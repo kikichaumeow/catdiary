@@ -329,8 +329,11 @@
   .stockcard.warn .alert{color:#a87414;}
   .srow{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-top:8px;}
   .srow .fitem{flex:1 1 90px;}
+  .srow .fitem label{display:block;font-size:11.5px;color:var(--ink-soft);margin-bottom:3px;white-space:nowrap;}
+  .srow .fitem input,.srow .fitem select{width:100%;box-sizing:border-box;}
   .srow button,.sbtn{padding:8px 14px;border-radius:5px;border:1px solid var(--line-strong);background:var(--paper-2);font-family:inherit;font-size:13px;cursor:pointer;color:var(--ink);}
   .srow button.pri{background:var(--catcolor,var(--tabby));color:#fff;border:none;font-weight:600;}
+  .secttitle{font-family:'Noto Serif TC',serif;font-weight:600;font-size:14px;margin:4px 0 8px;color:var(--ink);}
   .stocksum{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin-bottom:14px;font-size:13px;}
   .stocksum b{color:var(--brick);}
   .furrow{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;color:var(--ink-soft);}
@@ -418,7 +421,7 @@
     <div class="viewtabs noprint" id="viewtabs">
       <button data-view="record" class="active">記錄</button>
       <button data-view="charts">走勢圖</button>
-      <button data-view="meds">藥量</button>
+      <button data-view="meds">存貨</button>
       <button data-view="report">醫生報告</button>
     </div>
     <div id="viewRecord">
@@ -553,6 +556,7 @@ const BLOOD_PARAMS = [
 const CAT_COLORS = ['#C07C3E','#748569','#5B6B8C','#A85843','#8C5A28','#6B7F8F'];
 
 let cats = [];
+let stockItems = [];
 let entriesByCat = {};
 let activeCatId = null;
 let selectedDate = todayStr();
@@ -703,10 +707,11 @@ async function refreshFromRemote(){
     store = out;
     cats=(store.cats)||[];
     cats.forEach(c=>{ c.condition=c.condition||''; c.medications=c.medications||[]; });
+    stockItems=(store.stockitems)||[];
     entriesByCat={};
     if(!cats.find(c=>c.id===activeCatId)) activeCatId=cats.length?cats[0].id:null;
     renderCatTabs();
-    if(activeCatId){ await ensureEntriesLoaded(activeCatId); }
+    await Promise.all(cats.map(c=>ensureEntriesLoaded(c.id)));
     render();
     setSync('已同步','ok');
   }catch(e){}
@@ -721,10 +726,11 @@ async function loadAll(){
   await initStorage();
   cats = (await safeGet('cats')) || [];
   cats.forEach(c=>{ c.condition = c.condition||''; c.medications = c.medications||[]; });
+  stockItems = (await safeGet('stockitems')) || [];
   if(cats.length){ activeCatId = cats[0].id; }
   document.getElementById('todayLabel').textContent = fmtDateLabel(todayStr());
   renderCatTabs();
-  if(activeCatId){ await ensureEntriesLoaded(activeCatId); }
+  await Promise.all(cats.map(c=>ensureEntriesLoaded(c.id)));
   render();
 }
 async function ensureEntriesLoaded(catId){
@@ -1691,18 +1697,126 @@ function stockInfo(cat,m){
   let endDate=null; if(days!==null){ const d=new Date(); d.setHours(12,0,0,0); d.setDate(d.getDate()+Math.floor(days)); endDate=d; }
   return {remaining,per,used,perDay,days,endDate,start:m.stock.start||m.stock.qty};
 }
+// ================= 存貨（罐頭、乾糧、貓砂等，所有貓共用） =================
+let editingItemId=null, addingItem=false;
+function feedChoices(){
+  const set=['乾糧','罐頭','零食'];
+  Object.values(entriesByCat).forEach(list=>(list||[]).forEach(e=>{ if(e.type==='feed'){ const v=(e.fields.detail||'').trim(); if(v && !set.includes(v) && set.length<14) set.push(v); } }));
+  return set;
+}
+function itemInfo(it){
+  const per=it.per>0?it.per:1;
+  let n=0;
+  if(it.link){
+    Object.values(entriesByCat).forEach(list=>(list||[]).forEach(e=>{ if(e.type==='feed' && (e.fields.detail||'').trim()===it.link && entryCreated(e)>=it.since) n++; }));
+  }
+  const used=n*per;
+  const remaining=Math.round((it.qty-used)*1000)/1000;
+  const daysSince=Math.max(0,(Date.now()-it.since)/DAY);
+  let rate=null, auto=false;
+  if(it.link && n>0 && daysSince>=2){ rate=used/daysSince; auto=true; }
+  else if(it.perDay>0) rate=it.perDay;
+  const days=(rate&&rate>0)?Math.max(0,remaining)/rate:null;
+  let endDate=null; if(days!==null){ const d=new Date(); d.setHours(12,0,0,0); d.setDate(d.getDate()+Math.floor(days)); endDate=d; }
+  return {per,n,used,remaining,rate,auto,days,endDate};
+}
+function lowItems(){
+  return (stockItems||[]).map(it=>({it,i:itemInfo(it)})).filter(x=>x.i.remaining<=0||(x.i.days!==null&&x.i.days<=7));
+}
+function renderItemCards(){
+  const el=document.getElementById('itemCards'); if(!el) return;
+  const choices=feedChoices();
+  const formHtml=(it)=>{
+    const id=it?it.id:'new';
+    const unit=it?it.unit:'罐';
+    const info=it?itemInfo(it):null;
+    return `<div class="stockcard"><div class="sname">${it?'修改：'+escapeHtml(it.name):'加存貨'}</div>`+
+      `<div class="srow"><div class="fitem" style="flex-basis:100%"><label>名稱</label><input type="text" id="it_name_${id}" value="${it?escapeHtml(it.name):''}" placeholder="例:吞拿魚罐頭"></div></div>`+
+      `<div class="srow"><div class="fitem"><label>而家剩餘數量</label><input type="text" inputmode="decimal" id="it_qty_${id}" value="${info?qtyStr(Math.max(0,info.remaining)):''}" placeholder="例:24"></div>`+
+      `<div class="fitem" style="max-width:100px"><label>單位</label><input type="text" id="it_unit_${id}" list="unitlist" value="${escapeHtml(unit)}"></div></div>`+
+      `<div class="srow"><div class="fitem" style="flex-basis:100%"><label>餵食時自動扣減（撳呢個餵食選項就扣）</label><select id="it_link_${id}"><option value="">唔自動扣（自己手動記）</option>${choices.map(c=>`<option ${it&&it.link===c?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select></div></div>`+
+      `<div class="srow"><div class="fitem"><label>每次扣幾多</label><input type="text" id="it_per_${id}" value="${it&&it.per?qtyStr(it.per):'1'}" placeholder="例:1 或 1/2"></div>`+
+      `<div class="fitem"><label>每日大約用量（可留空）</label><input type="text" inputmode="decimal" id="it_day_${id}" value="${it&&it.perDay?qtyStr(it.perDay):''}" placeholder="例:2"></div></div>`+
+      `<div class="srow"><button class="pri" data-saveitem="${id}">${it?'儲存':'加入'}</button><button data-cancelitem="1">取消</button></div></div>`;
+  };
+  let html='';
+  const low=lowItems();
+  if(low.length) html+=`<div class="stocksum">⚠ 快用完：`+low.map(x=>`<b>${escapeHtml(x.it.name)}</b>${x.i.remaining<=0?'（已冇）':'（約 '+Math.floor(x.i.days)+' 日）'}`).join('、')+`</div>`;
+  html+=(stockItems||[]).map(it=>{
+    if(editingItemId===it.id) return formHtml(it);
+    const i=itemInfo(it);
+    const cls=(i.remaining<=0||(i.days!==null&&i.days<=7))?'low':((i.days!==null&&i.days<=14)?'warn':'');
+    const pct=Math.max(0,Math.min(100,it.start>0?i.remaining/it.start*100:0));
+    return `<div class="stockcard ${cls}"><div class="sname">${escapeHtml(it.name)}${it.link?` <span class="prntag">食「${escapeHtml(it.link)}」自動扣</span>`:''}</div>`+
+      `<div class="sbig">${qtyStr(Math.max(0,i.remaining))}<small>${escapeHtml(it.unit)}</small></div>`+
+      `<div class="ssub">${it.link?`每次餵食扣 ${qtyStr(i.per)} ${escapeHtml(it.unit)} · 已用 ${qtyStr(i.used)}（${i.n} 次）`:'手動記錄用量'}</div>`+
+      `<div class="sbar"><i style="width:${pct}%"></i></div>`+
+      (i.days!==null?`<div class="ssub">按${i.auto?'你實際用量（約 '+qtyStr(Math.round(i.rate*10)/10)+' / 日）':'每日 '+qtyStr(it.perDay)+' '+escapeHtml(it.unit)}，仲夠用約 <b>${Math.floor(i.days)}</b> 日 · 約 ${i.endDate.getMonth()+1}月${i.endDate.getDate()}日用完</div>`:'<div class="ssub">未有用量資料，暫時估唔到幾時用完（填「每日大約用量」或者用自動扣減）</div>')+
+      (i.remaining<=0?'<div class="alert">已經冇貨，要補貨！</div>':(cls==='low'?'<div class="alert">快用完，記得買</div>':''))+
+      `<div class="srow"><div class="fitem"><label>補貨（${escapeHtml(it.unit)}）</label><input type="text" inputmode="decimal" id="irefill_${it.id}" placeholder="例:24"></div><button class="pri" data-irefill="${it.id}">補貨</button></div>`+
+      `<div class="srow"><div class="fitem"><label>手動減少（${escapeHtml(it.unit)}）</label><input type="text" inputmode="decimal" id="iuse_${it.id}" placeholder="例:1"></div><button data-iuse="${it.id}">扣減</button><button data-iedit="${it.id}">修改</button><button data-idel="${it.id}">刪除</button></div></div>`;
+  }).join('');
+  if(addingItem) html+=formHtml(null);
+  else html+=`<button class="sbtn" id="addItemBtn" style="width:100%;padding:11px">＋ 加存貨（罐頭、乾糧、貓砂…）</button>`;
+  html+=`<datalist id="unitlist"><option>罐</option><option>包</option><option>袋</option><option>盒</option><option>kg</option><option>支</option><option>個</option></datalist>`;
+  el.innerHTML=html;
+  const find=id=>stockItems.find(x=>x.id===id);
+  const save=async()=>{ await safeSet('stockitems',stockItems); renderMeds(currentCat()); render(); };
+  const a=el.querySelector('#addItemBtn'); if(a) a.onclick=()=>{ addingItem=true; editingItemId=null; renderItemCards(); };
+  el.querySelectorAll('[data-cancelitem]').forEach(b=>b.onclick=()=>{ addingItem=false; editingItemId=null; renderItemCards(); });
+  el.querySelectorAll('[data-iedit]').forEach(b=>b.onclick=()=>{ editingItemId=b.dataset.iedit; addingItem=false; renderItemCards(); });
+  el.querySelectorAll('[data-saveitem]').forEach(b=>b.onclick=async()=>{
+    const id=b.dataset.saveitem; const g=k=>document.getElementById('it_'+k+'_'+id);
+    const name=g('name').value.trim(); const qty=parseQty(g('qty').value); const per=parseQty(g('per').value); const day=parseQty(g('day').value);
+    if(!name||isNaN(qty)||qty<0){ alert('請填名稱同現有數量'); return; }
+    const link=g('link').value; if(link && (isNaN(per)||per<=0)){ alert('自動扣減要填「每次扣幾多」（數字）'); return; }
+    if(id==='new'){
+      stockItems.push({id:'si_'+Date.now(),name,unit:g('unit').value.trim()||'個',qty,start:qty,since:Date.now(),per:(per>0?per:1),perDay:(day>0?day:0),link});
+    } else {
+      const it=find(id); it.name=name; it.unit=g('unit').value.trim()||'個'; it.per=(per>0?per:1); it.perDay=(day>0?day:0); it.link=link;
+      const cur=itemInfo(it);   // 數量有改就由而家重新計
+      if(Math.abs(qty-Math.max(0,cur.remaining))>1e-9){ it.qty=qty; it.start=qty; it.since=Date.now(); }
+    }
+    addingItem=false; editingItemId=null; await save();
+  });
+  el.querySelectorAll('[data-irefill]').forEach(b=>b.onclick=async()=>{
+    const it=find(b.dataset.irefill); const add=parseQty(document.getElementById('irefill_'+it.id).value);
+    if(isNaN(add)||add<=0){ alert('請輸入補貨數量'); return; }
+    const base=Math.max(0,itemInfo(it).remaining); it.qty=base+add; it.start=base+add; it.since=Date.now(); await save();
+  });
+  el.querySelectorAll('[data-iuse]').forEach(b=>b.onclick=async()=>{
+    const it=find(b.dataset.iuse); const n=parseQty(document.getElementById('iuse_'+it.id).value);
+    if(isNaN(n)||n<=0){ alert('請輸入要減少嘅數量'); return; }
+    it.qty=Math.round((it.qty-n)*1000)/1000; await save();
+  });
+  el.querySelectorAll('[data-idel]').forEach(b=>b.onclick=async()=>{
+    const it=find(b.dataset.idel); if(!confirm('刪除存貨「'+it.name+'」？')) return;
+    stockItems=stockItems.filter(x=>x.id!==it.id); await save();
+  });
+}
+function currentCat(){ return cats.find(c=>c.id===activeCatId); }
+function renderMeds(cat){
+  const el=document.getElementById('viewMeds');
+  el.innerHTML='<div class="secttitle">藥物 · '+escapeHtml(cat.name)+'</div><div id="medCards"></div><div class="secttitle" style="margin-top:22px">罐頭、乾糧、用品 · 所有貓共用</div><div id="itemCards"></div>';
+  renderMedCards(cat); renderItemCards();
+}
+
 function renderLowBanner(cat){
   const el=document.getElementById('lowbanner'); if(!el) return;
   const low=(cat.medications||[]).map(m=>({m,i:stockInfo(cat,m)})).filter(x=>x.i&&(x.i.remaining<=0||(x.i.days!==null&&x.i.days<=7)));
-  if(!low.length){ el.hidden=true; el.innerHTML=''; return; }
+  const li=lowItems();
+  if(!low.length && !li.length){ el.hidden=true; el.innerHTML=''; return; }
   el.hidden=false;
-  el.innerHTML='<span>⚠ 藥快食哂：'+low.map(x=>'<b>'+escapeHtml(x.m.name)+'</b>'+(x.i.remaining<=0?'（已食哂）':'（約 '+Math.floor(x.i.days)+' 日）')).join('、')+'</span><span class="lbgo">睇藥量 ›</span>';
+  const parts=[];
+  if(low.length) parts.push('藥快食哂：'+low.map(x=>'<b>'+escapeHtml(x.m.name)+'</b>'+(x.i.remaining<=0?'（已食哂）':'（約 '+Math.floor(x.i.days)+' 日）')).join('、'));
+  if(li.length) parts.push('存貨快用完：'+li.map(x=>'<b>'+escapeHtml(x.it.name)+'</b>'+(x.i.remaining<=0?'（已冇）':'（約 '+Math.floor(x.i.days)+' 日）')).join('、'));
+  el.innerHTML='<span>⚠ '+parts.join(' ｜ ')+'</span><span class="lbgo">睇存貨 ›</span>';
   el.onclick=()=>setView('meds');
 }
-function renderMeds(cat){
-  const el=document.getElementById('viewMeds');
+function renderMedCards(cat){
+  const el=document.getElementById('medCards');
   const meds=cat.medications||[];
-  if(!meds.length){ el.innerHTML='<div class="chartempty">仲未有藥物，去「記錄」頁嘅「健康檔案」加藥先。</div>'; return; }
+  if(!meds.length){ el.innerHTML='<div class="chartempty" style="padding:10px 0">仲未有藥物，去「記錄」頁嘅「健康檔案」加藥先。</div>'; return; }
   const infos=meds.map(m=>({m,i:stockInfo(cat,m)}));
   const soon=infos.filter(x=>x.i&&x.i.days!==null&&x.i.days<=14).sort((a,b)=>a.i.days-b.i.days);
   let html='';
